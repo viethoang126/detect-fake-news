@@ -7,7 +7,6 @@ from model_embedding.embedding import load_data, WeatherVectorDB
 from storage.db import insert_article, delete_old_data
 from storage.init_db import init_sqlite_db
 from config import DEFAULT_URLS
-from temporal.temporal_detector import TemporalDetector
 
 
 def crawl_and_sync(urls=None):

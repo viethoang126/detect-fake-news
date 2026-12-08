@@ -1,56 +1,45 @@
 import json
+import os
 import re
-import numpy as np
-from transformers import AutoTokenizer, pipeline
-import torch
-from config import LLM_MAX_TOKENS, LLM_TEMPERATURE
+from openai import OpenAI, BadRequestError
+from config import LLM_MAX_TOKENS, LLM_TEMPERATURE, LLM_TIMEOUT_SECONDS, LLM_MAX_RETRIES
+
 
 class LLMClient:
     def __init__(self, model_id):
-        print(f"Khởi tạo model {model_id}...", flush=True)
-        
-        self.tokenizer = AutoTokenizer.from_pretrained(model_id, padding_side="left", trust_remote_code=True)
-        
-        try:
-            self.generator = pipeline(
-                "text-generation", 
-                model=model_id,
-                tokenizer=self.tokenizer,
-                device="cpu",
-                trust_remote_code=True
-            )
-            print(f" Model {model_id} khởi tạo thành công!", flush=True)
-        except Exception as e:
-            print(f"  Lỗi khi load với CPU: {e}. Đang thử với GPU...", flush=True)
-            self.generator = pipeline(
-                "text-generation", 
-                model=model_id,
-                tokenizer=self.tokenizer,
-                trust_remote_code=True
-            )
+        api_key = os.environ.get("OPENAI_API_KEY")
+        if not api_key:
+            raise RuntimeError("Thiếu biến môi trường OPENAI_API_KEY")
+        self.model_id = model_id
+        self.client = OpenAI(
+            api_key=api_key,
+            timeout=LLM_TIMEOUT_SECONDS,
+            max_retries=LLM_MAX_RETRIES,
+        )
+        print(f" Sẵn sàng gọi OpenAI API với model {model_id}", flush=True)
 
     def generate(self, system_message: str, user_message: str) -> str:
-        prompt_text = f"System: {system_message}\n\nUser: {user_message}\n\nAssistant:"
+        params = {
+            "model": self.model_id,
+            "messages": [
+                {"role": "system", "content": system_message},
+                {"role": "user", "content": user_message},
+            ],
+            "max_completion_tokens": LLM_MAX_TOKENS,
+            "response_format": {"type": "json_object"},
+            "temperature": LLM_TEMPERATURE,
+        }
         try:
-            output = self.generator(
-                prompt_text,
-                max_new_tokens=LLM_MAX_TOKENS,
-                temperature=LLM_TEMPERATURE,
-                do_sample=False,  
-                num_beams=1,
-            )
-            
-            
-            if isinstance(output, list) and len(output) > 0:
-                result = output[0].get('generated_text', '')
-                
-                if 'Assistant:' in result:
-                    result = result.split('Assistant:')[-1].strip()
-                return result if result else "{}"
-            else:
-                return "{}"
+            try:
+                response = self.client.chat.completions.create(**params)
+            except BadRequestError as e:
+                if "temperature" not in str(e).lower():
+                    raise
+                params.pop("temperature")
+                response = self.client.chat.completions.create(**params)
+            return response.choices[0].message.content or "{}"
         except Exception as e:
-            print(f" Lỗi generate: {e}", flush=True)
+            print(f" Lỗi gọi OpenAI API: {e}", flush=True)
             return "{}"
 
 def build_reasoning_prompt(
@@ -176,11 +165,24 @@ def build_reasoning_prompt(
     evidence cùng thời gian và địa điểm cho thấy hiện tượng đó xảy ra,
     phải chọn FAKE.
 
-    9. Chỉ chọn UNCERTAIN khi evidence không đủ thông tin để xác định
+    9. Chọn UNCERTAIN khi evidence không đủ thông tin để xác định
     rõ thời gian, địa điểm hoặc sự kiện, hoặc khi các dữ liệu mâu thuẫn
-    mà không có căn cứ rõ ràng.
+    mà không có căn cứ rõ ràng. Cụ thể, chọn UNCERTAIN khi:
+    - không evidence nào nhắc đến địa điểm được hỏi (hoặc vùng chứa
+      địa điểm đó);
+    - evidence chỉ cùng chủ đề chung mà không nói về hiện tượng,
+      mức độ hoặc số liệu được hỏi;
+    - evidence không phủ nhận hay xác nhận được điều query nói.
 
-    10. KHÔNG được trả về UNCERTAIN chỉ vì vẫn muốn "an toàn". Nếu
+    10. Việc evidence không nhắc tới một hiện tượng KHÔNG chứng minh
+    hiện tượng đó không xảy ra; trường hợp đó chọn UNCERTAIN, không
+    chọn FAKE. Chỉ chọn FAKE khi evidence cùng thời gian và địa điểm
+    nêu thông tin trái với query.
+
+    11. "Semantic similarity" chỉ là điểm tìm kiếm, không phải bằng
+    chứng. Điểm cao không có nghĩa evidence xác nhận query.
+
+    12. KHÔNG được trả về UNCERTAIN chỉ vì vẫn muốn "an toàn". Nếu
     evidence đã đủ để khẳng định hoặc bác bỏ, hãy quyết định.
 
 
@@ -217,13 +219,8 @@ def parse_json_safe(text, results):
         except json.JSONDecodeError:
             pass
     
-    text_upper = text.upper()
-    if "REAL" in text_upper:
-        label = "REAL"
-    elif "FAKE" in text_upper:
-        label = "FAKE"
-    else:
-        label = "UNCERTAIN"
+    found = set(re.findall(r"\b(REAL|FAKE|UNCERTAIN)\b", text.upper()))
+    label = found.pop() if len(found) == 1 else "UNCERTAIN"
     
     return {
         "label": label,

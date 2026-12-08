@@ -3,11 +3,10 @@ import sqlite3
 import re
 from datetime import datetime
 from config import DB_PATH, CHUNK_SIZE, CHUNK_OVERLAP, CHUNK_SEPARATORS
-from temporal.temporal_detector import TemporalDetector
-import re
+from temporal.temporal_detector import TemporalDetector, find_dates
 
 def chunk_text(text) -> list: 
-    splitter = RecursiveCharacterTextSplitter( chunk_size=CHUNK_SIZE, chunk_overlap=CHUNK_OVERLAP, separators=CHUNK_SEPARATORS ) 
+    splitter = RecursiveCharacterTextSplitter( chunk_size=CHUNK_SIZE, chunk_overlap=CHUNK_OVERLAP, separators=CHUNK_SEPARATORS, is_separator_regex=True )
     chunks = splitter.split_text(text) 
     return chunks 
 
@@ -15,19 +14,14 @@ temporal_detector = TemporalDetector()
 
 
 def canonical_event_date(temporal_expressions: str, published_time: str):
-    explicit_match = re.search(
-        r"(?:ngày\s+)?(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?",
-        temporal_expressions or "",
-    )
-    if explicit_match:
-        day = int(explicit_match.group(1))
-        month = int(explicit_match.group(2))
-        year_text = explicit_match.group(3)
-        year = int(year_text) if year_text else int(published_time[:4])
-        if year < 100:
-            year += 2000
+    explicit_dates = find_dates(temporal_expressions)
+    if explicit_dates:
+        explicit_match = explicit_dates[0]
+        year = explicit_match["year"] or int(published_time[:4])
         try:
-            return datetime(year, month, day).strftime("%Y-%m-%d")
+            return datetime(
+                year, explicit_match["month"], explicit_match["day"]
+            ).strftime("%Y-%m-%d")
         except ValueError:
             pass
     return published_time[:10] if published_time else None
@@ -69,7 +63,7 @@ def inherit_temporal_context(chunks, published_time):
     ]
 
 
-TEMPORAL_CONTEXT_VERSION = 2
+TEMPORAL_CONTEXT_VERSION = 3
 
 def process_and_add_article(vector_db, article_id: str, text: str, reference_time: str):
     conn = sqlite3.connect(DB_PATH)
@@ -172,7 +166,6 @@ def process_and_add_article(vector_db, article_id: str, text: str, reference_tim
             "temporal_expressions": temporal_expressions,
             "temporal_source": temporal_source,
             "temporal_context_version": TEMPORAL_CONTEXT_VERSION,
-            "location": "",
             "source": "official_weather"
         }
         chunk_metadata.append(metadata)

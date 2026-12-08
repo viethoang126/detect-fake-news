@@ -1,9 +1,9 @@
+import calendar
 import sqlite3
 import re
 from sentence_transformers import SentenceTransformer
 import os
 import chromadb
-from datetime import datetime
 from datetime import datetime, timedelta
 from config import (
     DB_PATH,
@@ -12,6 +12,16 @@ from config import (
     EMBEDDING_COLLECTION_NAME,
     VECTOR_DB_TIME_WINDOW_DAYS,
     EMBEDDING_MAX_LENGTH,
+)
+from temporal.temporal_detector import find_dates
+
+# Từ nối hai ngày thành một khoảng: "đến", "tới" hoặc dấu gạch, kèm tối đa hai từ
+# đệm ("đến hết", "đến sáng"). Đoạn nối dài hơn không phải khoảng ngày.
+_RANGE_CONNECTOR = re.compile(r"[)\]]?\s*(?:đến|tới|[-–—])(?:\s+[^\W\d_]+){0,2}\s*\(?")
+
+# Khoảng ngày chung tháng viết gọn: "24 - 28/09", "21–23/9/2026".
+_COMPACT_RANGE = re.compile(
+    r"(?<![\w./])(\d{1,2})\s*[-–—]\s*(\d{1,2})/(\d{1,2})(?:/(\d{4}|\d{2}))?(?![\d/]|\.\d)"
 )
 
 
@@ -55,51 +65,68 @@ class WeatherVectorDB:
 
     @staticmethod
     def _date_parts(value: str):
-        matches = re.findall(
-            r"(?<!\d)(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?(?!\d)",
-            value or "",
-        )
-        dates = []
-        for day, month, year in matches:
-            dates.append((int(day), int(month), int(year) if year else None))
-        return dates
+        return [
+            (date["day"], date["month"], date["year"])
+            for date in find_dates(value)
+        ]
 
     @classmethod
     def _date_ranges(cls, value: str):
         """Expand Vietnamese date ranges such as 21/9 đến 23/9."""
-        date_pattern = re.compile(
-            r"(?:ngày\s+)?(\d{1,2})[/-](\d{1,2})"
-            r"(?:[/-](\d{2,4}))?",
-            re.IGNORECASE,
-        )
         ranges = []
-        matches = list(date_pattern.finditer(value or ""))
+        matches = find_dates(value)
         for first, second in zip(matches, matches[1:]):
-            connector = value[first.end():second.start()]
-            connector_lower = connector.lower()
-            if not (
-                "\u0111\u1ebfn" in connector_lower
-                or "t\u1edbi" in connector_lower
-                or "-" in connector
-                or "–" in connector
-                or "—" in connector
-            ):
+            connector = value[first["end"]:second["start"]].strip().lower()
+            if not _RANGE_CONNECTOR.fullmatch(connector):
                 continue
-            start_day, start_month, start_year = first.groups()
-            end_day, end_month, end_year = second.groups()
-            start_year = int(start_year) if start_year else None
-            end_year = int(end_year) if end_year else start_year
-            if start_year is None and end_year is None:
-                start_day = int(start_day)
-                start_month = int(start_month)
-                end_day = int(end_day)
-                end_month = int(end_month)
-                if not (1 <= start_month <= 12 and 1 <= end_month <= 12):
-                    continue
-                if not (1 <= start_day <= 31 and 1 <= end_day <= 31):
-                    continue
-                ranges.append((start_day, start_month, end_day, end_month))
+            ranges.append((
+                first["day"], first["month"], first["year"],
+                second["day"], second["month"], second["year"],
+            ))
+        for match in _COMPACT_RANGE.finditer(value or ""):
+            first_day, last_day, month = (int(match.group(i)) for i in (1, 2, 3))
+            year_text = match.group(4)
+            year = int(year_text) + (2000 if year_text and len(year_text) == 2 else 0) if year_text else None
+            if not 1 <= month <= 12:
+                continue
+            if not 1 <= first_day <= last_day <= calendar.monthrange(year or 2000, month)[1]:
+                continue
+            ranges.append((first_day, month, year, last_day, month, year))
         return ranges
+
+    @staticmethod
+    def _range_overlaps(range_value, start, end):
+        """Khoảng ngày của chunk có giao với khoảng ngày của query không.
+
+        Khoảng có năm thì so theo ngày đầy đủ; thiếu năm thì thử các năm quanh
+        khoảng query (năm trước, năm đầu, năm cuối) và cho phép vắt qua năm.
+        """
+        start_day, start_month, start_year, end_day, end_month, end_year = range_value
+        if start_year is None and end_year is None:
+            years = [(year, year) for year in {start.year - 1, start.year, end.year}]
+        elif end_year is None:
+            years = [(start_year, start_year)]
+        elif start_year is None:
+            years = [(end_year, end_year)]
+        else:
+            years = [(start_year, end_year)]
+
+        for first_year, second_year in years:
+            try:
+                range_start = datetime(first_year, start_month, start_day)
+                range_end = datetime(second_year, end_month, end_day)
+                if range_end < range_start:
+                    if end_year is None:
+                        range_end = range_end.replace(year=range_end.year + 1)
+                    elif start_year is None:
+                        range_start = range_start.replace(year=range_start.year - 1)
+                    else:
+                        continue
+            except ValueError:
+                continue
+            if range_start <= end and range_end >= start:
+                return True
+        return False
 
     @classmethod
     def _matches_requested_dates(cls, metadata, start_date, end_date, text=""):
@@ -112,48 +139,37 @@ class WeatherVectorDB:
         if start > end:
             start, end = end, start
 
-        requested = {
-            (current.day, current.month)
+        requested_days = [
+            start + timedelta(days=offset)
             for offset in range((end - start).days + 1)
-            for current in [start + timedelta(days=offset)]
-        }
+        ]
+        requested_day_month = {(day.day, day.month) for day in requested_days}
+        requested_full = {(day.year, day.month, day.day) for day in requested_days}
         metadata_dates = cls._date_parts(
             metadata.get("temporal_expressions", "")
         )
         metadata_dates.extend(cls._date_parts(text))
 
-        for range_value in (
+        for range_text in (
             metadata.get("temporal_expressions", ""),
             text,
         ):
-            for start_day, start_month, end_day, end_month in cls._date_ranges(
-                range_value
-            ):
-                try:
-                    range_start = datetime(start.year, start_month, start_day)
-                    range_end = datetime(start.year, end_month, end_day)
-                except ValueError:
-                    continue
-                if range_end < range_start:
-                    range_end = range_end.replace(year=range_end.year + 1)
-                if any(
-                    range_start.date() <= current.date() <= range_end.date()
-                    for current in (
-                        start + timedelta(days=offset)
-                        for offset in range((end - start).days + 1)
-                    )
-                ):
+            for range_value in cls._date_ranges(range_text):
+                if cls._range_overlaps(range_value, start, end):
                     return True
 
         for day, month, year in metadata_dates:
-            if (day, month) in requested:
+            if year is None:
+                if (day, month) in requested_day_month:
+                    return True
+            elif (year, month, day) in requested_full:
                 return True
 
         event_date = metadata.get("event_date")
         if event_date:
             try:
                 event = datetime.strptime(str(event_date), "%Y-%m-%d")
-                return (event.day, event.month) in requested
+                return (event.year, event.month, event.day) in requested_full
             except ValueError:
                 pass
         return False
@@ -188,43 +204,10 @@ class WeatherVectorDB:
             end_date = target_date
 
         query_vector = self.get_embedding(query_comment)
-        conditions = []
-        indexed_locations = False
-        if target_locations and len(target_locations) > 0:
-            try:
-                indexed_locations = bool(
-                    self.collection.get(
-                        where={"location": {"$ne": ""}},
-                        limit=1,
-                    ).get("ids")
-                )
-            except Exception:
-                indexed_locations = False
-
-        if indexed_locations:
-            loc_conditions = []
-            for loc in target_locations:
-                location = str(loc).strip()
-                if location:
-                    loc_conditions.append({"location": {"$contains": location}})
-            
-            if len(loc_conditions) == 1:
-                conditions.append(loc_conditions[0])
-            elif len(loc_conditions) >= 2:
-                conditions.append({"$or": loc_conditions})
-        if len(conditions) == 1:
-            where_clause = conditions[0]
-        elif len(conditions) > 1:
-            where_clause = {"$and": conditions}
-        else:
-            where_clause = None
-
         query_args = {
             "query_embeddings": [query_vector],
             "n_results": max(top_k, self.collection.count()),
         }
-        if where_clause is not None:
-            query_args["where"] = where_clause
 
         response = self.collection.query(**query_args)
 

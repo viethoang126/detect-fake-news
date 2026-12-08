@@ -5,6 +5,8 @@ from typing import Dict, List, Optional, Tuple
 
 import dateparser
 
+from temporal.temporal_detector import find_dates
+
 try:
     from underthesea import ner
 except ImportError:  
@@ -18,10 +20,46 @@ class QueryParser():
             'DATE_ORDER': 'DMY' 
         }
 
+    @staticmethod
+    def _explicit_date_range(text: str, text_lower: str, today: datetime):
+        """Khoảng 'từ <d/m[/y]> đến|tới <d/m[/y]> [năm yyyy]' với hai ngày tường minh."""
+        dates = find_dates(text_lower)
+        for first, second in zip(dates, dates[1:]):
+            head = re.search(r"(?<!\w)từ\s+$", text_lower[:first["start"]])
+            link = re.fullmatch(r"\s*(?:đến|tới)\s*", text_lower[first["end"]:second["start"]])
+            if not (head and link):
+                continue
+            end_pos = second["end"]
+            year_match = re.match(r"\s+năm\s+(\d{4})", text_lower[end_pos:])
+            trailing_year = int(year_match.group(1)) if year_match else None
+            if year_match:
+                end_pos += year_match.end()
+            start_year = first["year"] or second["year"] or trailing_year or today.year
+            end_year = second["year"] or first["year"] or trailing_year or today.year
+            try:
+                start = datetime(start_year, first["month"], first["day"])
+                end = datetime(end_year, second["month"], second["day"])
+                if end < start:
+                    if first["year"] or second["year"] or trailing_year:
+                        continue
+                    end = end.replace(year=end.year + 1)
+            except ValueError:
+                continue
+            source = text if len(text) == len(text_lower) else text_lower
+            return (
+                start.strftime("%Y-%m-%d"),
+                end.strftime("%Y-%m-%d"),
+                source[head.start():end_pos].strip(),
+            )
+        return None
+
     def extract_time_range(self, text: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
         text_lower = text.lower()
         today = datetime.now()
-        range_match = re.search(r"từ\s+(.+?)\s+(đến|tới)\s+(.+?)(\s+năm\s+\d{4}|$|\b)", text_lower)
+        explicit_range = self._explicit_date_range(text, text_lower, today)
+        if explicit_range:
+            return explicit_range
+        range_match =re.search(r"từ\s+(.+?)\s+(đến|tới)\s+(.+?)(\s+năm\s+\d{4}|$|\b)", text_lower)
         if range_match:
             raw_start = range_match.group(1)
             raw_end = range_match.group(3)
@@ -33,20 +71,16 @@ class QueryParser():
                 if d2.year == 1900: d2 = d2.replace(year=today.year)
                 return d1.strftime("%Y-%m-%d"), d2.strftime("%Y-%m-%d"), range_match.group(0).strip()
 
-        explicit_match = re.search(
-            r"(?:ngày\s+)?\(?(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?\)?",
-            text_lower,
-        )
-        if explicit_match:
-            day = int(explicit_match.group(1))
-            month = int(explicit_match.group(2))
-            year_text = explicit_match.group(3)
-            year = int(year_text) if year_text else today.year
-            if year < 100:
-                year += 2000
+        explicit_dates = find_dates(text_lower)
+        if explicit_dates:
+            explicit_match = explicit_dates[0]
             try:
-                explicit_date = datetime(year, month, day).strftime("%Y-%m-%d")
-                return explicit_date, explicit_date, explicit_match.group(0).strip()
+                explicit_date = datetime(
+                    explicit_match["year"] or today.year,
+                    explicit_match["month"],
+                    explicit_match["day"],
+                ).strftime("%Y-%m-%d")
+                return explicit_date, explicit_date, explicit_match["text"]
             except ValueError:
                 pass
 

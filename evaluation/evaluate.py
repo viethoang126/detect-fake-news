@@ -3,39 +3,26 @@ import sys
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
+import argparse
+import importlib.util
+
 import pandas as pd
 
-from services.sync import crawl_and_sync
 from LLM_reasoning.LLM_reasoning import llm_reasoning, LLMClient
 from model_embedding.embedding import WeatherVectorDB
 from query_parser.query_parser import QueryParser
-from config import LLM_MODEL_ID, VECTOR_DB_SCORE_THRESHOLD
-import traceback
+from services.pipeline import search_evidence, no_evidence_detection
+from config import LLM_MODEL_ID
 
 def predict(query, vector_db, query_parser, llm):
 
     
     parsed_query = query_parser.parse(query)
 
-    time_info = parsed_query.get("time_info", {})
-    start_date = time_info.get("start_date")
-    end_date = time_info.get("end_date")
-
-    
-    raw_results = vector_db.search_relevant_chunks(
-        query_comment=parsed_query["cleaned_query"],
-        start_date=start_date,
-        end_date=end_date,
-        target_locations=parsed_query.get("locations", [])
-    )
-
-    results = [
-        r for r in raw_results
-        if r["score"] >= VECTOR_DB_SCORE_THRESHOLD
-    ]
+    results = search_evidence(vector_db, parsed_query)
 
     if not results:
-        return "UNCERTAIN"
+        return no_evidence_detection()["label"]
 
     detection = llm_reasoning(
         llm,
@@ -49,11 +36,49 @@ def predict(query, vector_db, query_parser, llm):
 
 
 
-def main():
+METRICS_SCRIPT = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    ".claude", "skills", "rag-evaluation", "scripts", "compute_metrics.py",
+)
 
-    print("Đồng bộ dữ liệu...")
 
-    vector_db, inserted_articles, synced_articles = crawl_and_sync()
+def load_metrics_module():
+    spec = importlib.util.spec_from_file_location("compute_metrics", METRICS_SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def report_metrics(rows):
+    if not os.path.exists(METRICS_SCRIPT):
+        correct = sum(1 for r in rows if r["pred"] == r["label"])
+        print(f"Accuracy: {correct / len(rows):.2%} ({correct}/{len(rows)})" if rows else "Accuracy: 0.00% (0/0)")
+        return
+    metrics = load_metrics_module()
+    metrics.print_report(metrics.evaluate(rows, ks=[1, 3, 5]), "Kết quả đánh giá evaluation/test.csv")
+
+
+def get_vector_db(sync=False):
+    if sync:
+        from services.sync import crawl_and_sync
+        print("Đồng bộ dữ liệu (--sync)...")
+        vector_db, _, _ = crawl_and_sync()
+        return vector_db
+
+    vector_db = WeatherVectorDB()
+    if vector_db.collection.count() == 0:
+        raise SystemExit("ChromaDB đang trống. Chạy main.py hoặc thêm --sync để nạp dữ liệu trước khi đánh giá.")
+    print(f"Dùng corpus hiện có: {vector_db.collection.count()} chunks (không crawl, không xóa dữ liệu).")
+    return vector_db
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Đánh giá trên evaluation/test.csv")
+    parser.add_argument("--sync", action="store_true",
+                        help="crawl và đồng bộ dữ liệu trước khi đánh giá (mặc định: dùng corpus hiện có)")
+    args = parser.parse_args(argv)
+
+    vector_db = get_vector_db(sync=args.sync)
 
     print("Khởi tạo Query Parser...")
     query_parser = QueryParser()
@@ -64,16 +89,16 @@ def main():
     current_folder = os.path.dirname(os.path.abspath(__file__))
     csv_path = os.path.join(current_folder, "test.csv")
     df = pd.read_csv(csv_path)
-    num_true_label = 0
-    for _,row in df.iterrows():
-        query = row['query']
-        label = row['label']
-        prediction = predict(query, vector_db, query_parser, llm)
-        if prediction == label:
-            num_true_label +=1
+    rows = []
+    for _, row in df.iterrows():
+        prediction = predict(row['query'], vector_db, query_parser, llm)
+        rows.append({
+            "id": str(row.get("id", len(rows))),
+            "label": str(row['label']).strip().upper(),
+            "pred": str(prediction).strip().upper(),
+        })
 
-    accuracy = num_true_label / len(df) if len(df) else 0.0
-    print(f"Accuracy: {accuracy:.2%} ({num_true_label}/{len(df)})")
+    report_metrics(rows)
 
 if __name__ == "__main__":
     main()

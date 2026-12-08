@@ -1,9 +1,10 @@
 
 from services.sync import crawl_and_sync
 from LLM_reasoning.LLM_reasoning import llm_reasoning, LLMClient
-from model_embedding.embedding import WeatherVectorDB
 from query_parser.query_parser import QueryParser
-from config import LLM_MODEL_ID, VECTOR_DB_SCORE_THRESHOLD
+from storage.db import log_fact_check
+from services.pipeline import search_evidence, no_evidence_detection
+from config import LLM_MODEL_ID
 import traceback
 
 
@@ -41,20 +42,17 @@ def main():
             print(f"   Query sạch để embedding: '{parsed_query['cleaned_query']}'", flush=True)
             print(f"   Location/Event: {parsed_query.get('locations', [])}", flush=True)
             print("\n[STEP 2] Tìm kiếm evidence từ Vector DB...", flush=True)
-            raw_results = vector_db.search_relevant_chunks(
-                query_comment=parsed_query['cleaned_query'],
-                start_date=start_date,
-                end_date=end_date,
-                target_locations=parsed_query.get('locations', [])
-            )
-            results = [r for r in raw_results if r["score"] >= VECTOR_DB_SCORE_THRESHOLD]            
+            results = search_evidence(vector_db, parsed_query)
             if not results:
-                print(" Không tìm thấy tài liệu đối chứng đủ độ tin cậy.", flush=True)
+                detection = no_evidence_detection()
+                print(f" {detection['reason']}", flush=True)
+                print(f" KẾT LUẬN: {detection['label']}", flush=True)
+                log_fact_check(query, detection['label'], detection['reason'])
                 continue
             
             print(f" Tìm thấy {len(results)} evidence phù hợp:", flush=True)
             for i, r in enumerate(results, 1):
-                print(f"  [{i}] Score: {r['score']:.2%} | {r['text'][:60]}...", flush=True)
+                print(f"  [{i}] Similarity: {r['score']:.2%} | {r['text'][:60]}...", flush=True)
 
             if llm is None:
                 try:
@@ -70,6 +68,7 @@ def main():
                         "reason": "LLM không khả dụng; đây là các đoạn văn bản đối chứng:",
                         "matches": results
                     }, flush=True)
+                    log_fact_check(query, "UNCERTAIN", "LLM không khả dụng")
                     continue
 
             try:
@@ -80,10 +79,11 @@ def main():
                 KẾT LUẬN: {detection.get('label', 'UNCERTAIN'):12} 
                 Lý do: {detection.get('reason', 'N/A')} 
                 Nguồn: {detection.get('source', 'unknown')[:30]:30} 
-                Độ khớp: {detection.get('score', 0):25.2%} 
+                Similarity (không phải độ tin cậy): {detection.get('score', 0):.2%} 
 
             """
                 print(output, flush=True)
+                log_fact_check(query, detection.get('label', 'UNCERTAIN'), detection.get('reason', ''))
             except Exception as e:
                 print(f" ERROR khi gọi LLM: {str(e)}", flush=True)
                 traceback.print_exc()

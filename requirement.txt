@@ -2,8 +2,10 @@ requests
 beautifulsoup4
 sentence_transformers
 chromadb
-transformers
+openai
 torch
 langchain-text-splitters
 underthesea
 dateparser
+python-dotenv
+pandas

@@ -25,3 +25,5 @@ vector_db/
 *.gguf
 *.bin
 *.safetensors
+# Benchmark runs / snapshots
+runs/
