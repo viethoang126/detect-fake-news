@@ -75,13 +75,12 @@ Mọi tham số nằm trong `config.py`: đường dẫn DB, model embedding, `C
 | `LLM_reasoning/` | Prompt, gọi OpenAI API, phân tích JSON |
 | `services/` | Điều phối crawl và đồng bộ; bước tìm bằng chứng dùng chung |
 | `storage/` | Khởi tạo SQLite, truy vấn, bảng log |
-| `evaluation/` | Dữ liệu kiểm thử và script đánh giá |
+| `evaluation/` | Dữ liệu kiểm thử, script đánh giá và tính metric (`compute_metrics.py`) |
 | `tests/` | Test đơn vị |
-| `.claude/` | Quy tắc, agent và skill cho Claude Code (xem `.claude/CLAUDE.md`) |
 
 ## Đánh giá
 
-`evaluation/evaluate.py` in Accuracy, Precision/Recall/F1 theo nhãn, Macro-F1 và confusion matrix. Để tái lập, dùng skill `rag-evaluation` (`.claude/skills/rag-evaluation/`): `run_benchmark.py` chạy trên một bản sao ChromaDB và ghi `predictions.csv`, `run_config.json`; `compute_metrics.py` tính metric và so sánh với baseline. Recall@K, Precision@K, MRR cần cột `gold_article_ids` trong benchmark.
+`evaluation/evaluate.py` in Accuracy, Precision/Recall/F1 theo nhãn, Macro-F1 và confusion matrix. Công thức nằm ở `evaluation/compute_metrics.py` (chỉ dùng thư viện chuẩn), cũng chạy được độc lập trên file `predictions.csv` có các cột `id,label,pred` (`--help` để xem tùy chọn, gồm so sánh với baseline). Recall@K, Precision@K, MRR cần thêm cột `gold_article_ids` (và `retrieved_article_ids`) trong file đó.
 
 ## Hạn chế đã biết
 

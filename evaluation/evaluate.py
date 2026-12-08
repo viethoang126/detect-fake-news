@@ -36,10 +36,7 @@ def predict(query, vector_db, query_parser, llm):
 
 
 
-METRICS_SCRIPT = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-    ".claude", "skills", "rag-evaluation", "scripts", "compute_metrics.py",
-)
+METRICS_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "compute_metrics.py")
 
 
 def load_metrics_module():

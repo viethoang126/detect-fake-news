@@ -27,3 +27,6 @@ vector_db/
 *.safetensors
 # Benchmark runs / snapshots
 runs/
+
+# Claude Code (cấu hình cục bộ)
+.claude/
